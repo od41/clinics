@@ -50,19 +50,33 @@ class ClinicScraper:
         state_links = []
         
         # Find the main content area and look for state links
-        main_content = soup.find('main') or soup.find('div', class_='content') or soup
+        # Based on the HTML provided, the regions are in articles within a div with class 'featured-posts'
+        featured_posts = soup.find('div', class_='featured-posts')
+        if featured_posts:
+            for article in featured_posts.find_all('article'):
+                link = article.find('a', href=True)
+                if link:
+                    href = link.get('href', '')
+                    # Get the title from the h3 tag if available
+                    h3 = article.find('h3')
+                    text = h3.get_text(strip=True) if h3 else link.get_text(strip=True)
+                    
+                    if '/regions/' in href:
+                        full_url = urljoin(self.base_url, href)
+                        state_links.append((text, full_url))
         
-        # Look for links to state pages - they usually follow a pattern
-        for link in main_content.find_all('a', href=True):
-            href = link.get('href', '')
-            text = link.get_text(strip=True)
-            
-            # Filter for actual state/region pages
-            if '/our-clinics/' in href and href != '/our-clinics/':
-                # Avoid "View map" and other non-clinic links
-                if text and len(text) > 2 and 'map' not in text.lower() and 'phone' not in text.lower():
-                    full_url = urljoin(self.base_url, href)
-                    state_links.append((text, full_url))
+        # If featured_posts not found, fallback to previous logic but with stricter filtering
+        if not state_links:
+            main_content = soup.find('main') or soup.find('div', class_='content') or soup
+            for link in main_content.find_all('a', href=True):
+                href = link.get('href', '')
+                text = link.get_text(strip=True)
+                
+                # Filter for actual region pages
+                if '/our-clinics/regions/' in href:
+                    if text and len(text) > 2 and 'read more' not in text.lower():
+                        full_url = urljoin(self.base_url, href)
+                        state_links.append((text, full_url))
         
         # Remove duplicates while preserving order
         seen = set()
@@ -72,19 +86,11 @@ class ClinicScraper:
                 seen.add(url)
                 unique_states.append((text, url))
         
-        # Filter to only keep top-level states (usually 1-3 word names)
-        filtered_states = []
+        print(f"DEBUG: Found {len(unique_states)} state links:")
         for text, url in unique_states:
-            # Skip entries that look like individual clinic names (typically longer)
-            word_count = len(text.split())
-            if word_count <= 3 and not any(clinic_keyword in text.lower() for clinic_keyword in ['allsports', 'podiatry', 'foot', 'ortho']):
-                filtered_states.append((text, url))
-        
-        print(f"DEBUG: Found {len(filtered_states)} state links:")
-        for text, url in filtered_states:
             print(f"  - {text}: {url}")
         
-        return filtered_states
+        return unique_states
 
     def clean_text(self, text: str) -> str:
         """Remove unwanted UI elements and clean text"""
