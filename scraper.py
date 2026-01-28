@@ -152,93 +152,118 @@ class ClinicScraper:
         }
 
         try:
-            # Get all text from the element
-            text_content = clinic_element.get_text(strip=True)
+            # Use page_soup for broader context if available (it often contains the full page)
+            # Otherwise use clinic_element which might be a card or a container
+            search_context = page_soup if page_soup else clinic_element
+
+            # 1. Extract Name
+            # Primary: Look for h1 with itemprop or entry-title class (typical for clinic pages)
+            name_elem = search_context.find(['h1', 'h2', 'h3'], class_=re.compile(r'entry-title|clinic-name'))
+            if not name_elem:
+                name_elem = search_context.find(['h1', 'h2', 'h3'], itemprop="name headline")
             
-            # Extract clinic name - usually in a heading or strong tag
-            for tag in ['h2', 'h3', 'h4', 'strong', 'b']:
-                name_elem = clinic_element.find(tag)
-                if name_elem:
-                    name = self.clean_text(name_elem.get_text(strip=True))
-                    if self.is_valid_clinic_name(name):
-                        data['Name of Clinic'] = name
-                        break
+            if name_elem:
+                data['Name of Clinic'] = self.clean_text(name_elem.get_text(strip=True))
             
-            # If no name found, try to get it from a link
+            # Fallback for name if still empty
             if not data['Name of Clinic']:
-                link = clinic_element.find('a')
-                if link:
-                    name = self.clean_text(link.get_text(strip=True))
-                    if self.is_valid_clinic_name(name):
-                        data['Name of Clinic'] = name
+                name_selectors = [('h1', {}), ('h2', {}), ('h3', {}), ('strong', {}), ('b', {})]
+                for tag, attrs in name_selectors:
+                    elem = clinic_element.find(tag, attrs)
+                    if elem:
+                        name = self.clean_text(elem.get_text(strip=True))
+                        if self.is_valid_clinic_name(name):
+                            data['Name of Clinic'] = name
+                            break
 
-            # Extract email
-            email_match = re.search(r'[\w\.-]+@[\w\.-]+\.\w+', text_content)
-            if email_match:
-                data['Email'] = email_match.group(0)
-
-            # Extract phone number - Australian numbers
-            phone_patterns = [
-                r'\(07\)\s?\d{4}\s?\d{4}',  # (07) XXXX XXXX
-                r'07\s?\d{4}\s?\d{4}',      # 07 XXXX XXXX
-                r'\(\d{2}\)\s?\d{4}\s?\d{4}',  # (02/03/08) XXXX XXXX
-                r'0\d\s?\d{4}\s?\d{4}',     # 0X XXXX XXXX
-                r'\+61\s?\d\s?\d{4}\s?\d{4}',  # +61 X XXXX XXXX
-            ]
+            # 2. Extract Address
+            address_div = search_context.find('div', class_='address')
+            if address_div:
+                # The address often contains an icon span like <span class="i-heartxp">i</span>
+                # and then the address text. We want to clean this.
+                address_text = address_div.get_text(separator=' ', strip=True)
+                # Remove common icon characters if they appear at the start (e.g., 'i', 'V', 'j')
+                # In the provided HTML, it's <span class="i-heartxp">i</span>
+                address_text = re.sub(r'^[a-zA-Z]\s+', '', address_text)
+                data['Address'] = address_text
             
-            for pattern in phone_patterns:
-                phone_match = re.search(pattern, text_content)
-                if phone_match:
-                    data['Phone'] = phone_match.group(0)
-                    break
+            # Fallback for address - search for common patterns
+            if not data['Address']:
+                lines = [line.strip() for line in clinic_element.get_text(separator='\n').split('\n') if line.strip()]
+                address_candidates = []
+                for line in lines:
+                    cleaned_line = self.clean_text(line)
+                    if not cleaned_line or len(cleaned_line) < 5:
+                        continue
+                    if any(x in cleaned_line.lower() for x in ['book', 'view', 'call', 'click', 'get directions']):
+                        continue
+                    if re.search(r'^\d+\s+[A-Z]', cleaned_line) or re.search(r'[A-Z]{2,3}\s\d{4}$', cleaned_line):
+                        address_candidates.append(cleaned_line)
+                if address_candidates:
+                    data['Address'] = ', '.join(list(dict.fromkeys(address_candidates)))
 
-            # Extract address - split by newlines and look for address-like patterns
-            lines = [line.strip() for line in clinic_element.get_text(separator='\n').split('\n') if line.strip()]
-            
-            address_candidates = []
-            for line in lines:
-                # Clean the line first
-                cleaned_line = self.clean_text(line)
-                if not cleaned_line or len(cleaned_line) < 5:
-                    continue
-                
-                # Skip lines that are just UI elements or invalid
-                if any(x in cleaned_line.lower() for x in ['book', 'view', 'call', 'click']):
-                    continue
-                
-                # Look for lines with numbers and street names
-                if re.search(r'^\d+\s+[A-Z][a-z\s]+(?:Street|St|Road|Rd|Avenue|Ave|Boulevard|Blvd|Lane|Ln|Drive|Dr|Way|Close|Court|Ct|Place|Pl|Building|Bldg|Terrace|Tce|Green|Way)', cleaned_line, re.IGNORECASE):
-                    address_candidates.append(cleaned_line)
-                # Also capture Australian suburbs/postcodes
-                elif re.search(r'^[A-Z][a-z\s]+(?:\s\d{4})?$', cleaned_line) and len(cleaned_line) > 5 and len(cleaned_line) < 50:
-                    address_candidates.append(cleaned_line)
-            
-            if address_candidates:
-                # Remove duplicates while preserving order
-                seen = set()
-                unique_addresses = []
-                for addr in address_candidates:
-                    if addr not in seen:
-                        seen.add(addr)
-                        unique_addresses.append(addr)
-                data['Address'] = ', '.join(unique_addresses)
+            # 3. Extract Email
+            email_elem = search_context.find('a', href=re.compile(r'^mailto:'))
+            if email_elem:
+                data['Email'] = email_elem.get('href').replace('mailto:', '').split('?')[0]
+            else:
+                email_match = re.search(r'[\w\.-]+@[\w\.-]+\.\w+', search_context.get_text())
+                if email_match:
+                    data['Email'] = email_match.group(0)
 
-            # Extract services - look for common service keywords
+            # 4. Extract Phone
+            # Look for tel: links
+            phone_links = search_context.find_all('a', href=re.compile(r'^tel:'))
+            if phone_links:
+                # If multiple, the last one is often the direct clinic number in the metabox
+                data['Phone'] = phone_links[-1].get('href').replace('tel:', '').strip()
+            
+            if not data['Phone']:
+                # Look for the span with 'U' icon which often precedes phone numbers
+                phone_icon = search_context.find('span', string='U')
+                if phone_icon and phone_icon.parent:
+                    phone_text = phone_icon.parent.get_text(strip=True).replace('U', '').strip()
+                    if re.search(r'\d', phone_text):
+                        data['Phone'] = phone_text
+            
+            if not data['Phone']:
+                phone_patterns = [
+                    r'\(0\d\)\s?\d{4}\s?\d{4}',
+                    r'0\d\s?\d{4}\s?\d{4}',
+                    r'\+61\s?\d\s?\d{4}\s?\d{4}'
+                ]
+                for pattern in phone_patterns:
+                    phone_match = re.search(pattern, search_context.get_text())
+                    if phone_match:
+                        data['Phone'] = phone_match.group(0)
+                        break
+
+            # 5. Extract Services
             services = []
-            service_keywords = [
-                'Orthotics', 'Ingrown Toenails', 'Podiatry', 'Surgical', 
-                'Gait Analysis', 'Footcare', 'Orthotic', 'Laser', 'Custom',
-                'Diabetic', 'Children', 'Sports', 'Clinical', 'Biomechanical'
-            ]
+            # Specific selector for services in the new 2020 layout
+            service_container = search_context.find('div', class_='clinic-2020-services')
+            if service_container:
+                service_elems = service_container.find_all('h3')
+                for s in service_elems:
+                    services.append(s.get_text(strip=True))
             
-            for keyword in service_keywords:
-                if keyword.lower() in text_content.lower():
-                    services.append(keyword)
+            # Fallback for services - search for keywords in the whole text
+            if not services:
+                service_keywords = [
+                    'Orthotics', 'Ingrown Toenails', 'Podiatry', 'Surgical', 
+                    'Gait Analysis', 'Footcare', 'Laser', 'Diabetic', 'Custom',
+                    'Children', 'Sports', 'Clinical', 'Biomechanical', 'NDIS'
+                ]
+                text_content = search_context.get_text().lower()
+                for keyword in service_keywords:
+                    if keyword.lower() in text_content:
+                        services.append(keyword)
             
             if services:
-                data['Services'] = ', '.join(services)
+                # Remove duplicates while preserving order
+                data['Services'] = ', '.join(list(dict.fromkeys(services)))
 
-            # Only return if we have at least a name and it's valid
+            # Final validation
             if not data['Name of Clinic'] or not self.is_valid_clinic_name(data['Name of Clinic']):
                 return None
             
@@ -261,8 +286,39 @@ class ClinicScraper:
 
         clinics = []
         
-        # Look for clinic containers - typically divs with specific classes
-        main_content = soup.find('main') or soup.find('div', class_='content') or soup.find('div', class_='regional-clinics') or soup
+        # First, try to find the specific "regional-clinics" table from the provided HTML
+        regional_table = soup.find('div', class_='regional-clinics')
+        if regional_table:
+            # In this structure, each clinic is an 'a' tag with class 'feature-button'
+            clinic_links = regional_table.find_all('a', class_='feature-button')
+            for link in clinic_links:
+                clinic_info = self.extract_clinic_info(link, soup)
+                if clinic_info and clinic_info.get('Name of Clinic'):
+                    # If this is just a link list, we MUST follow the link to get details
+                    # check if we're missing all contact info
+                    if not any([clinic_info.get('Address'), clinic_info.get('Phone'), clinic_info.get('Email')]):
+                        href = link.get('href')
+                        if href:
+                            clinic_url = urljoin(self.base_url, href)
+                            print(f"    Fetching details for: {clinic_info['Name of Clinic']}")
+                            clinic_soup = self.get_page(clinic_url)
+                            if clinic_soup:
+                                # On clinic pages, the info is usually in the main content area
+                                # We'll pass the whole page soup as the element
+                                details = self.extract_clinic_info(clinic_soup, clinic_soup)
+                                if details:
+                                    # Update our info with what we found on the subpage
+                                    for key in ['Address', 'Email', 'Phone', 'Services']:
+                                        if details.get(key):
+                                            clinic_info[key] = details[key]
+                    
+                    clinics.append(clinic_info)
+            
+            if clinics:
+                return clinics
+
+        # Fallback to the original heuristic-based approach
+        main_content = soup.find('main') or soup.find('div', class_='content') or soup
         
         # Common clinic container patterns
         clinic_containers = []
@@ -289,12 +345,12 @@ class ClinicScraper:
         for container in clinic_containers:
             # Skip containers that are too large or too small
             text = container.get_text()
-            if len(text) < 20 or len(text) > 5000:
+            if len(text) < 10 or len(text) > 5000:
                 continue
             
             clinic_info = self.extract_clinic_info(container, soup)
             if clinic_info and clinic_info.get('Name of Clinic'):
-                # Ensure we have at least some contact info (address, phone, or email)
+                # For general patterns, we still want some contact info to avoid garbage
                 has_contact_info = any([
                     clinic_info.get('Address'),
                     clinic_info.get('Phone'),
